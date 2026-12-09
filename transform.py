@@ -9,6 +9,7 @@ Author(s): James Meyers (james.meyers@nexteer.com)
 '''
 
 # Standard Imports
+import ipaddress
 import json
 import logging
 
@@ -68,6 +69,8 @@ def normalize_and_filter(raw_logs: list[dict], r_flag: bool, n_flag: bool, adom:
         if not r_flag:
             raw_logs[i] = None
 
+    if adom == "United_States":
+        plant_4_6_split(all_logs)
 
     if n_flag:
         with open(f"{adom}normalizedLogs.txt", "w", encoding="utf-8") as file:
@@ -215,3 +218,60 @@ def aggreagate_log(all_logs: list[dict], adom: str, interval_start: str) -> tupl
     top_destination_bytes = sorted(destination_ip_buckets.values(), key=lambda x: x["sentbyte"] + x["rcvdbyte"], reverse=True)[:1000]
 
     return (list(traffic_buckets.values()), list(source_ip_buckets.values()), destination_count_summary, top_destination_occurences, top_destination_bytes)
+
+def plant_4_6_split(logs: list[dict]) -> None:
+    '''
+    Splits combined MFGP04-06COREFW1 devname entries into MFGP04COREFW1 or MFGP06COREFW1
+    based on which plant's subnet the log's srcip (or dstip if srcip is external/unmatched) belongs to.
+    Unmatched or invalid IPs are labeled MFGP04-06COREFW1_UNKNOWN.
+    '''
+    # Plant 4 and Plant 6 CIDR ranges
+    plant_4_subnets = tuple(
+        ipaddress.ip_network(cidr, strict=False)
+        for cidr in (
+            "10.194.24.0/24",
+            "172.18.0.0/16",
+            "172.19.10.0/24",
+            "172.19.11.0/24",
+            "172.19.12.0/24",
+            "172.19.13.0/24",
+            "192.168.10.0/24",
+            "192.168.29.0/24"
+        )
+    )
+    plant_6_subnets = tuple(
+        ipaddress.ip_network(cidr, strict=False)
+        for cidr in (
+            "10.194.21.0/24",
+            "10.199.118.0/24",
+            "10.199.124.0/24",
+            "172.20.0.0/16",
+            "192.168.1.0/24"
+        )
+    )
+
+    ip_cache: dict[str | None, str | None] = {}
+
+    def match_plant(ip_str: str | None) -> str | None:
+        if ip_str in ip_cache:
+            return ip_cache[ip_str]
+
+        matched = None
+        try:
+            ip_obj = ipaddress.ip_address(ip_str)
+            if any(ip_obj in net for net in plant_4_subnets):
+                matched = "MFGP04COREFW1"
+            elif any(ip_obj in net for net in plant_6_subnets):
+                matched = "MFGP06COREFW1"
+        except (TypeError, ValueError):
+            pass
+
+        ip_cache[ip_str] = matched
+        return matched
+
+    for record in logs:
+        if record.get("devname") != "MFGP04-06COREFW1":
+            continue
+
+        resolved_devname = match_plant(record.get("srcip")) or match_plant(record.get("dstip"))
+        record["devname"] = resolved_devname or "MFGP04-06_IDFs" #MFGP04-06_IDFs handles the IDF to MDF traffic on 169.254.x.x (link local addresses)
